@@ -19,10 +19,12 @@ import {
   fetchDirectUrl,
   fetchGoogleSheetCsv,
   importRowsAsDeck,
+  mergeRowsIntoDeck,
   parseJsonTable,
   parseTextTable,
   parseUploadedFile,
   prepareImportPreview,
+  quickImportGoogleSheetToDeck,
   resyncDeckFromSource,
 } from '../core/importer.js';
 import { getCardStatus, getStatusLabel } from '../core/srs.js';
@@ -36,9 +38,12 @@ export async function renderDecksView(container, app) {
   let lastImportReport = null;
   let inspectedDeckId = null;
   let renamingDeckId = null;
+  let addToDeckId = null;
+  let currentDecks = [];
 
   async function render() {
     const [decks, cards] = await Promise.all([getAllDecks(), getAllCards()]);
+    currentDecks = decks;
     const countsByDeck = new Map();
     for (const c of cards) {
       countsByDeck.set(c.deckId, (countsByDeck.get(c.deckId) || 0) + 1);
@@ -105,6 +110,7 @@ export async function renderDecksView(container, app) {
                       </div>
                       <div class="deck-actions">
                         <button type="button" class="btn btn-sm btn-primary deck-study-btn" data-id="${d.id}" ${total === 0 ? 'disabled' : ''}>⚡ Ôn bộ này</button>
+                        <button type="button" class="btn btn-sm btn-ok-soft deck-add-btn" data-id="${d.id}">➕ Thêm từ</button>
                         <button type="button" class="btn btn-sm btn-soft deck-inspect-btn" data-id="${d.id}">👁 Xem từ</button>
                         <button type="button" class="btn btn-sm btn-soft deck-rename-btn" data-id="${d.id}">✏️ Đổi tên</button>
                         ${canSync ? `<button type="button" class="btn btn-sm btn-soft deck-sync-btn" data-id="${d.id}">🔄 Đồng bộ lại</button>` : ''}
@@ -119,10 +125,11 @@ export async function renderDecksView(container, app) {
           }
         </section>
 
+        <div id="deck-add-slot"></div>
         <div id="deck-inspector-slot"></div>
 
         <section class="card">
-          <h2>Thêm bộ từ mới</h2>
+          <h2>Nhập bộ từ mới (hoặc ghép vào bộ sẵn có)</h2>
           <div class="tab-pills" role="tablist">
             <button type="button" class="tab-pill ${activeTab === 'gsheet' ? 'active' : ''}" data-tab="gsheet">📊 Google Sheet</button>
             <button type="button" class="tab-pill ${activeTab === 'paste' ? 'active' : ''}" data-tab="paste">📋 Dán trực tiếp</button>
@@ -140,8 +147,9 @@ export async function renderDecksView(container, app) {
             lastImportReport
               ? `
             <div class="alert-box alert-ok" style="margin-top:12px;">
-              <strong>Kết quả nhập bộ từ "${escapeHtml(lastImportReport.deck.name)}":</strong>
+              <strong>Kết quả nhập vào bộ "${escapeHtml(lastImportReport.deck.name)}":</strong>
               Thêm mới <strong>${lastImportReport.addedCount}</strong> từ ·
+              ${lastImportReport.updatedCount ? `Cập nhật <strong>${lastImportReport.updatedCount}</strong> từ · ` : ''}
               Trùng bỏ qua <strong>${lastImportReport.duplicateCount}</strong> ·
               Dòng lỗi <strong>${lastImportReport.errorCount}</strong>.
               ${
@@ -158,12 +166,158 @@ export async function renderDecksView(container, app) {
     `;
 
     bindEvents(decks);
+    if (addToDeckId) {
+      renderAddToDeckPanel(decks.find((d) => d.id === addToDeckId));
+    }
     if (inspectedDeckId) {
       await renderInspector(inspectedDeckId);
     }
     if (previewState) {
       renderPreviewBox();
     }
+  }
+
+  /**
+   * Bảng "Thêm từ vào bộ từ" (hỗ trợ tự nhận diện cột từ link Google Sheet hoặc thêm nhanh 1 từ).
+   */
+  function renderAddToDeckPanel(deck) {
+    const slot = container.querySelector('#deck-add-slot');
+    if (!slot || !deck) return;
+
+    const prefillUrl = deck.sourceType === 'gsheet' && deck.sourceUrl ? deck.sourceUrl : '';
+    slot.innerHTML = `
+      <section class="card card-illustrated">
+        <div class="section-head">
+          <div>
+            <h3>➕ Thêm từ vào bộ "${escapeHtml(deck.name)}"</h3>
+            <p class="muted-label">Dán link Google Sheet để máy tự nhận diện cột và gộp từ mới (giữ nguyên tiến độ học), hoặc nhập nhanh từng từ.</p>
+          </div>
+          <button type="button" class="btn btn-sm btn-soft" id="btn-close-add-panel">Đóng</button>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="deck-add-gsheet-url">📊 Dán link Google Sheet (tự nhận diện Hán tự / Pinyin / Nghĩa / Ví dụ)</label>
+          <input type="url" id="deck-add-gsheet-url" class="input" placeholder="https://docs.google.com/spreadsheets/d/..." value="${escapeHtml(prefillUrl)}" />
+          <label class="hw-check-pill" style="width:fit-content;">
+            <input type="checkbox" id="deck-add-save-link" checked />
+            <span>Lưu link này để dùng nút Đồng bộ lại sau này</span>
+          </label>
+          <div class="quick-grid-2">
+            <button type="button" class="btn btn-primary" id="btn-deck-auto-gsheet">🤖 Tự nhận diện &amp; Thêm ngay</button>
+            <button type="button" class="btn btn-soft" id="btn-deck-preview-gsheet">👁 Xem trước &amp; chỉnh cột</button>
+          </div>
+          <div id="deck-add-gsheet-status" class="alert-box" style="display:none;"></div>
+        </div>
+
+        <hr style="border:none;border-top:2px dashed var(--border);margin:14px 0;" />
+
+        <form id="deck-quick-word-form">
+          <div class="field-label" style="margin-bottom:8px;">✍️ Hoặc thêm nhanh 1 từ mới</div>
+          <div class="mapping-grid">
+            <input type="text" id="qw-hanzi" class="input hanzi-font" placeholder="Hán tự * (vd: 锻炼)" required />
+            <input type="text" id="qw-pinyin" class="input" placeholder="Pinyin (trống sẽ tự sinh)" />
+            <input type="text" id="qw-meaning" class="input" placeholder="Nghĩa tiếng Việt * (vd: rèn luyện)" required />
+            <input type="text" id="qw-example" class="input" placeholder="Ví dụ (tuỳ chọn)" />
+          </div>
+          <button type="submit" class="btn btn-ok-soft">➕ Thêm 1 từ vào bộ</button>
+        </form>
+      </section>
+    `;
+
+    slot.querySelector('#btn-close-add-panel')?.addEventListener('click', () => {
+      addToDeckId = null;
+      slot.innerHTML = '';
+    });
+
+    const statusBox = slot.querySelector('#deck-add-gsheet-status');
+    const showStatus = (msg, ok) => {
+      statusBox.textContent = msg;
+      statusBox.className = `alert-box ${ok ? 'alert-ok' : 'alert-error'}`;
+      statusBox.style.display = 'block';
+    };
+
+    // Tự động nhận diện cột từ Google Sheet và thêm thẳng vào bộ từ hiện tại
+    slot.querySelector('#btn-deck-auto-gsheet')?.addEventListener('click', async () => {
+      const url = slot.querySelector('#deck-add-gsheet-url')?.value?.trim();
+      const saveLink = slot.querySelector('#deck-add-save-link')?.checked !== false;
+      if (!url) {
+        showStatus('Vui lòng dán đường link Google Sheet.', false);
+        return;
+      }
+      const btn = slot.querySelector('#btn-deck-auto-gsheet');
+      btn.disabled = true;
+      btn.textContent = 'Đang tự nhận diện...';
+      try {
+        const res = await quickImportGoogleSheetToDeck({
+          deckId: deck.id,
+          url,
+          saveSyncSource: saveLink,
+        });
+        lastImportReport = res;
+        showToast(
+          `Đã nhận diện & thêm vào "${deck.name}": +${res.addedCount} từ mới, cập nhật ${res.updatedCount} từ.`,
+          'ok',
+          4200
+        );
+        app.refreshBadges();
+        await render();
+      } catch (err) {
+        showStatus(err.message || 'Không thể tự nhận diện từ Google Sheet.', false);
+        btn.disabled = false;
+        btn.textContent = '🤖 Tự nhận diện & Thêm ngay';
+      }
+    });
+
+    // Tải Google Sheet để người dùng xem trước & chỉnh lại cột trước khi ghép vào bộ này
+    slot.querySelector('#btn-deck-preview-gsheet')?.addEventListener('click', async () => {
+      const url = slot.querySelector('#deck-add-gsheet-url')?.value?.trim();
+      if (!url) {
+        showStatus('Vui lòng dán đường link Google Sheet.', false);
+        return;
+      }
+      try {
+        const { text } = await fetchGoogleSheetCsv(url);
+        const { rows } = parseTextTable(text);
+        if (!rows.length) throw new Error('Không đọc được dòng dữ liệu nào.');
+        const preview = prepareImportPreview(rows);
+        previewState = {
+          ...preview,
+          sourceType: 'gsheet',
+          sourceUrl: url,
+          deckName: deck.name,
+          targetDeckId: deck.id,
+        };
+        renderPreviewBox();
+        container.querySelector('#import-preview-slot')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (err) {
+        showStatus(err.message, false);
+      }
+    });
+
+    // Thêm nhanh 1 từ thủ công vào bộ từ
+    slot.querySelector('#deck-quick-word-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const hanzi = slot.querySelector('#qw-hanzi')?.value?.trim() || '';
+      const pinyinVal = slot.querySelector('#qw-pinyin')?.value?.trim() || '';
+      const meaning = slot.querySelector('#qw-meaning')?.value?.trim() || '';
+      const example = slot.querySelector('#qw-example')?.value?.trim() || '';
+      if (!hanzi || !meaning) {
+        showToast('Vui lòng nhập Hán tự và Nghĩa tiếng Việt.', 'warn');
+        return;
+      }
+      const res = await mergeRowsIntoDeck({
+        deckId: deck.id,
+        mapping: { hanzi: 0, pinyin: 1, meaning: 2, example: 3, hsk: -1, topic: -1 },
+        dataRows: [[hanzi, pinyinVal, meaning, example]],
+        updateExisting: true,
+      });
+      showToast(
+        res.addedCount > 0 ? `Đã thêm "${hanzi}" vào "${deck.name}"!` : `Đã cập nhật "${hanzi}" trong "${deck.name}"!`,
+        'ok'
+      );
+      app.refreshBadges();
+      await render();
+    });
   }
 
   function renderTabContent(tab) {
@@ -224,7 +378,8 @@ export async function renderDecksView(container, app) {
   function renderPreviewBox() {
     const slot = container.querySelector('#import-preview-slot');
     if (!slot || !previewState) return;
-    const { headers, previewRows, totalRows, mapping, deckName } = previewState;
+    const { headers, previewRows, totalRows, mapping, deckName, targetDeckId = '' } = previewState;
+    const targetDeckObj = targetDeckId ? currentDecks.find((d) => d.id === targetDeckId) : null;
 
     slot.innerHTML = `
       <div class="preview-card">
@@ -233,9 +388,23 @@ export async function renderDecksView(container, app) {
           <button type="button" class="btn btn-sm btn-soft" id="btn-cancel-preview">Đóng xem trước</button>
         </div>
 
-        <div class="field-group">
-          <label class="field-label" for="preview-deck-name">Tên bộ từ</label>
-          <input type="text" id="preview-deck-name" class="input" value="${escapeHtml(deckName)}" />
+        <div class="mapping-grid">
+          <label class="mapping-item">
+            <span>Đích lưu từ vựng</span>
+            <select id="preview-target-deck" class="select">
+              <option value="" ${!targetDeckObj ? 'selected' : ''}>✨ Tạo bộ từ mới</option>
+              ${currentDecks
+                .map(
+                  (d) =>
+                    `<option value="${d.id}" ${targetDeckId === d.id ? 'selected' : ''}>📥 Thêm vào bộ: ${escapeHtml(d.name)}</option>`
+                )
+                .join('')}
+            </select>
+          </label>
+          <label class="mapping-item" id="preview-new-name-wrap" style="${targetDeckObj ? 'display:none;' : ''}">
+            <span>Tên bộ từ mới</span>
+            <input type="text" id="preview-deck-name" class="input" value="${escapeHtml(deckName)}" />
+          </label>
         </div>
 
         <div class="mapping-grid">
@@ -280,7 +449,11 @@ export async function renderDecksView(container, app) {
 
         <div class="preview-actions">
           <button type="button" class="btn btn-primary btn-lg" id="btn-confirm-import">
-            ✓ Nhập ${totalRows} dòng thành bộ từ mới
+            ${
+              targetDeckObj
+                ? `✓ Thêm ${totalRows} dòng vào bộ "${escapeHtml(targetDeckObj.name)}"`
+                : `✓ Nhập ${totalRows} dòng thành bộ từ mới`
+            }
           </button>
         </div>
       </div>
@@ -290,6 +463,11 @@ export async function renderDecksView(container, app) {
       sel.addEventListener('change', () => {
         previewState.mapping[sel.dataset.field] = Number(sel.value);
       });
+    });
+
+    slot.querySelector('#preview-target-deck')?.addEventListener('change', (e) => {
+      previewState.targetDeckId = e.target.value;
+      renderPreviewBox();
     });
 
     slot.querySelector('#preview-deck-name')?.addEventListener('input', (e) => {
@@ -307,16 +485,32 @@ export async function renderDecksView(container, app) {
         return;
       }
       try {
-        const report = await importRowsAsDeck({
-          deckName: previewState.deckName || 'Bộ từ mới',
-          sourceType: previewState.sourceType,
-          sourceUrl: previewState.sourceUrl || '',
-          mapping: previewState.mapping,
-          dataRows: previewState.dataRows,
-        });
+        let report;
+        if (previewState.targetDeckId) {
+          report = await mergeRowsIntoDeck({
+            deckId: previewState.targetDeckId,
+            mapping: previewState.mapping,
+            dataRows: previewState.dataRows,
+            updateExisting: true,
+            sourceType: previewState.sourceUrl ? previewState.sourceType : undefined,
+            sourceUrl: previewState.sourceUrl || undefined,
+          });
+          showToast(
+            `Đã thêm +${report.addedCount} từ mới${report.updatedCount ? `, cập nhật ${report.updatedCount} từ` : ''} vào "${report.deck.name}"!`,
+            'ok'
+          );
+        } else {
+          report = await importRowsAsDeck({
+            deckName: previewState.deckName || 'Bộ từ mới',
+            sourceType: previewState.sourceType,
+            sourceUrl: previewState.sourceUrl || '',
+            mapping: previewState.mapping,
+            dataRows: previewState.dataRows,
+          });
+          showToast(`Đã nhập ${report.addedCount} từ mới!`, 'ok');
+        }
         lastImportReport = report;
         previewState = null;
-        showToast(`Đã nhập ${report.addedCount} từ mới!`, 'ok');
         app.refreshBadges();
         render();
       } catch (err) {
@@ -431,6 +625,19 @@ export async function renderDecksView(container, app) {
       });
     });
 
+    // Mở bảng thêm từ vào bộ (tự nhận diện từ Google Sheet hoặc thêm thủ công)
+    container.querySelectorAll('.deck-add-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        addToDeckId = addToDeckId === btn.dataset.id ? null : btn.dataset.id;
+        if (addToDeckId) {
+          renderAddToDeckPanel(decks.find((d) => d.id === addToDeckId));
+          container.querySelector('#deck-add-slot')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } else {
+          container.querySelector('#deck-add-slot').innerHTML = '';
+        }
+      });
+    });
+
     // Ôn tập trực tiếp từ bộ từ này
     container.querySelectorAll('.deck-study-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -519,6 +726,7 @@ export async function renderDecksView(container, app) {
         if (!window.confirm(`Xoá bộ từ "${deck.name}" và toàn bộ tiến độ của bộ này?`)) return;
         await deleteDeckAndCards(deck.id);
         if (inspectedDeckId === deck.id) inspectedDeckId = null;
+        if (addToDeckId === deck.id) addToDeckId = null;
         showToast(`Đã xoá "${deck.name}"`, 'info');
         app.refreshBadges();
         render();

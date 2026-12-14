@@ -12,7 +12,7 @@ import Papa from 'papaparse';
 import * as XLSX from 'xlsx';
 import { ensurePinyin } from './pinyin.js';
 import { createCardRecord } from './srs.js';
-import { getCardsByDeck, saveCardsBulk, saveDeck } from './db.js';
+import { getCardsByDeck, getDeck, saveCardsBulk, saveDeck } from './db.js';
 
 // Các trường chuẩn của ứng dụng
 export const FIELD_DEFS = [
@@ -455,6 +455,158 @@ export async function importRowsAsDeck({
 }
 
 /**
+ * Trích xuất các trường từ vựng từ một dòng dữ liệu theo bản đồ ghép cột.
+ */
+function extractRowFields(row, mapping) {
+  return {
+    hanzi: (mapping.hanzi >= 0 ? row[mapping.hanzi] : '')?.trim() || '',
+    rawPinyin: (mapping.pinyin >= 0 ? row[mapping.pinyin] : '')?.trim() || '',
+    meaning: (mapping.meaning >= 0 ? row[mapping.meaning] : '')?.trim() || '',
+    example: (mapping.example >= 0 ? row[mapping.example] : '')?.trim() || '',
+    hsk: (mapping.hsk >= 0 ? row[mapping.hsk] : '')?.trim() || '',
+    topic: (mapping.topic >= 0 ? row[mapping.topic] : '')?.trim() || '',
+  };
+}
+
+/**
+ * Gộp thêm danh sách dòng đã ghép cột vào một Bộ từ có sẵn:
+ * - Ghép theo Hán tự: thêm từ mới, cập nhật nghĩa/pinyin/ví dụ nếu có thay đổi.
+ * - Tuyệt đối KHÔNG làm mất tiến độ học (reading, writing, needPractice).
+ * - Có thể lưu kèm link nguồn Google Sheet / URL nếu người dùng muốn dùng cho nút Đồng bộ lại.
+ */
+export async function mergeRowsIntoDeck({
+  deckId,
+  mapping,
+  dataRows,
+  updateExisting = true,
+  sourceType,
+  sourceUrl,
+}) {
+  const deck = await getDeck(deckId);
+  if (!deck) {
+    throw new Error('Không tìm thấy bộ từ đích.');
+  }
+
+  const existingCards = await getCardsByDeck(deckId);
+  const byHanzi = new Map(existingCards.map((c) => [c.hanzi, c]));
+  const toSave = [];
+  const seenInFeed = new Set();
+  const errors = [];
+
+  let addedCount = 0;
+  let updatedCount = 0;
+  let duplicateCount = 0;
+  let errorCount = 0;
+
+  dataRows.forEach((row, idx) => {
+    const { hanzi, rawPinyin, meaning, example, hsk, topic } = extractRowFields(row, mapping);
+
+    if (!hanzi || !meaning) {
+      errorCount++;
+      if (errors.length < 10) {
+        errors.push(`Dòng ${idx + 1}: thiếu ${!hanzi ? 'Hán tự' : 'Nghĩa tiếng Việt'}`);
+      }
+      return;
+    }
+
+    if (seenInFeed.has(hanzi)) {
+      duplicateCount++;
+      return;
+    }
+    seenInFeed.add(hanzi);
+
+    const finalPinyin = ensurePinyin(hanzi, rawPinyin);
+    const existing = byHanzi.get(hanzi);
+
+    if (existing) {
+      if (updateExisting) {
+        const changed =
+          existing.meaning !== meaning ||
+          existing.pinyin !== finalPinyin ||
+          existing.example !== example ||
+          existing.hsk !== hsk ||
+          existing.topic !== topic;
+        if (changed) {
+          toSave.push({
+            ...existing,
+            pinyin: finalPinyin,
+            meaning,
+            example,
+            hsk,
+            topic,
+            updatedAt: Date.now(),
+          });
+          updatedCount++;
+          return;
+        }
+      }
+      duplicateCount++;
+    } else {
+      toSave.push(
+        createCardRecord({
+          deckId,
+          hanzi,
+          pinyin: finalPinyin,
+          meaning,
+          example,
+          hsk,
+          topic,
+        })
+      );
+      addedCount++;
+    }
+  });
+
+  await saveCardsBulk(toSave);
+  const updatedDeck = {
+    ...deck,
+    ...(sourceType ? { sourceType } : {}),
+    ...(sourceUrl ? { sourceUrl, mapping } : {}),
+    lastSyncedAt: Date.now(),
+  };
+  await saveDeck(updatedDeck);
+
+  return {
+    deck: updatedDeck,
+    addedCount,
+    updatedCount,
+    duplicateCount,
+    errorCount,
+    errors,
+  };
+}
+
+/**
+ * Tự động tải, nhận diện cột từ link Google Sheet và thêm thẳng từ vào bộ từ có sẵn.
+ */
+export async function quickImportGoogleSheetToDeck({ deckId, url, saveSyncSource = true }) {
+  const { text } = await fetchGoogleSheetCsv(url);
+  const { rows } = parseTextTable(text);
+  if (!rows.length) {
+    throw new Error('Google Sheet không có dòng dữ liệu nào.');
+  }
+  const preview = prepareImportPreview(rows);
+  if (preview.mapping.hanzi < 0 || preview.mapping.meaning < 0) {
+    throw new Error(
+      'Chưa tự nhận diện được đủ cột Hán tự và Nghĩa tiếng Việt. Hãy bấm "Xem trước & chỉnh cột" để ghép thủ công.'
+    );
+  }
+  const res = await mergeRowsIntoDeck({
+    deckId,
+    mapping: preview.mapping,
+    dataRows: preview.dataRows,
+    updateExisting: true,
+    sourceType: saveSyncSource ? 'gsheet' : undefined,
+    sourceUrl: saveSyncSource ? url.trim() : undefined,
+  });
+  return {
+    ...res,
+    headers: preview.headers,
+    mapping: preview.mapping,
+  };
+}
+
+/**
  * Đồng bộ lại bộ từ từ link Google Sheet hoặc link trực tiếp:
  * - Ghép theo Hán tự.
  * - Chỉ thêm từ mới và cập nhật nghĩa/pinyin/ví dụ/HSK/chủ đề.
@@ -478,81 +630,10 @@ export async function resyncDeckFromSource(deck) {
 
   const preview = prepareImportPreview(rows);
   const mapping = deck.mapping && deck.mapping.hanzi >= 0 ? deck.mapping : preview.mapping;
-  const existingCards = await getCardsByDeck(deck.id);
-  const byHanzi = new Map(existingCards.map((c) => [c.hanzi, c]));
-
-  const toSave = [];
-  let addedCount = 0;
-  let updatedCount = 0;
-  let errorCount = 0;
-  const seenInFeed = new Set();
-  let duplicateCount = 0;
-
-  for (const row of preview.dataRows) {
-    const hanzi = (mapping.hanzi >= 0 ? row[mapping.hanzi] : '')?.trim() || '';
-    const rawPinyin = (mapping.pinyin >= 0 ? row[mapping.pinyin] : '')?.trim() || '';
-    const meaning = (mapping.meaning >= 0 ? row[mapping.meaning] : '')?.trim() || '';
-    const example = (mapping.example >= 0 ? row[mapping.example] : '')?.trim() || '';
-    const hsk = (mapping.hsk >= 0 ? row[mapping.hsk] : '')?.trim() || '';
-    const topic = (mapping.topic >= 0 ? row[mapping.topic] : '')?.trim() || '';
-
-    if (!hanzi || !meaning) {
-      errorCount++;
-      continue;
-    }
-    if (seenInFeed.has(hanzi)) {
-      duplicateCount++;
-      continue;
-    }
-    seenInFeed.add(hanzi);
-
-    const finalPinyin = ensurePinyin(hanzi, rawPinyin);
-    const existing = byHanzi.get(hanzi);
-
-    if (existing) {
-      const changed =
-        existing.meaning !== meaning ||
-        existing.pinyin !== finalPinyin ||
-        existing.example !== example ||
-        existing.hsk !== hsk ||
-        existing.topic !== topic;
-      if (changed) {
-        toSave.push({
-          ...existing,
-          pinyin: finalPinyin,
-          meaning,
-          example,
-          hsk,
-          topic,
-          updatedAt: Date.now(),
-        });
-        updatedCount++;
-      }
-    } else {
-      toSave.push(
-        createCardRecord({
-          deckId: deck.id,
-          hanzi,
-          pinyin: finalPinyin,
-          meaning,
-          example,
-          hsk,
-          topic,
-        })
-      );
-      addedCount++;
-    }
-  }
-
-  await saveCardsBulk(toSave);
-  const updatedDeck = { ...deck, lastSyncedAt: Date.now() };
-  await saveDeck(updatedDeck);
-
-  return {
-    deck: updatedDeck,
-    addedCount,
-    updatedCount,
-    duplicateCount,
-    errorCount,
-  };
+  return mergeRowsIntoDeck({
+    deckId: deck.id,
+    mapping,
+    dataRows: preview.dataRows,
+    updateExisting: true,
+  });
 }
