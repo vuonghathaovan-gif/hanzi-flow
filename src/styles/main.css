@@ -681,6 +681,19 @@ p {
   font-weight: 800;
 }
 
+.deck-rename-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.deck-rename-input {
+  flex: 1;
+  min-width: 180px;
+}
+
 .deck-meta {
   display: flex;
   align-items: center;

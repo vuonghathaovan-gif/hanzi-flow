@@ -161,16 +161,24 @@ export async function renderStudyView(container, app, routeParams = {}) {
   const todayStr = getLocalDateStr();
   let dailyLog = await getDailyLog(todayStr);
 
-  const activeDeckIds = new Set(decks.filter((d) => d.enabled !== false).map((d) => d.id));
+  // Nếu người dùng bấm "Ôn bộ này" từ một bộ từ cụ thể thì chỉ lọc đúng bộ đó
+  const targetDeck = routeParams.deckId ? decks.find((d) => d.id === routeParams.deckId) : null;
+  const targetDeckIds = targetDeck
+    ? new Set([targetDeck.id])
+    : new Set(decks.filter((d) => d.enabled !== false).map((d) => d.id));
   const filterMode = routeParams.mode === 'wrong' ? 'wrong_only' : 'normal';
-  const queue = buildStudyQueue(allCards, activeDeckIds, settings, dailyLog, filterMode);
+  const queue = buildStudyQueue(allCards, targetDeckIds, settings, dailyLog, filterMode);
 
   if (!queue.length) {
     container.innerHTML = `
       <div class="view-stack">
         <section class="card empty-study-card">
           <h1>Chưa có từ vựng để học</h1>
-          <p>Bạn cần bật ít nhất một bộ từ hoặc nạp bộ mẫu HSK4 để bắt đầu phiên học.</p>
+          <p>${
+            targetDeck
+              ? `Bộ từ "${escapeHtml(targetDeck.name)}" hiện chưa có từ vựng nào.`
+              : 'Bạn cần bật ít nhất một bộ từ hoặc nạp bộ mẫu HSK4 để bắt đầu phiên học.'
+          }</p>
           <button type="button" class="btn btn-primary btn-lg" id="study-go-decks">📥 Tới Bộ từ &amp; Nhập</button>
         </section>
       </div>
@@ -179,7 +187,7 @@ export async function renderStudyView(container, app, routeParams = {}) {
     return;
   }
 
-  const activePool = allCards.filter((c) => activeDeckIds.has(c.deckId));
+  const activePool = allCards.filter((c) => targetDeckIds.has(c.deckId));
   const sessionStartTime = Date.now();
   let currentIndex = 0;
   let initialTotal = queue.length;
@@ -285,6 +293,7 @@ export async function renderStudyView(container, app, routeParams = {}) {
 
   function renderTopBar(subtitle) {
     const pct = Math.min(100, Math.round((currentIndex / Math.max(1, queue.length)) * 100));
+    const scopePrefix = targetDeck ? `Bộ: ${escapeHtml(targetDeck.name)} · ` : '';
     return `
       <div class="study-topbar">
         <button type="button" class="btn btn-sm btn-soft" id="study-exit-btn">✕ Thoát</button>
@@ -293,7 +302,7 @@ export async function renderStudyView(container, app, routeParams = {}) {
             <div class="progress-fill" style="width:${pct}%"></div>
           </div>
           <div class="study-progress-meta">
-            <span>${subtitle}</span>
+            <span>${scopePrefix}${subtitle}</span>
             <span>+${sessionXp} XP · ${currentIndex + 1}/${queue.length}</span>
           </div>
         </div>
@@ -352,7 +361,13 @@ export async function renderStudyView(container, app, routeParams = {}) {
           <div class="summary-art">${renderTrophySvg(96)}</div>
           <div class="summary-badge">🎉 Hoàn thành phiên học!</div>
           <h1>Tuyệt vời lắm!</h1>
-          <p class="muted-label">Bạn vừa hoàn tất ${initialTotal} lượt luyện tập ${filterMode === 'wrong_only' ? '(ôn từ hay sai)' : ''}.</p>
+          <p class="muted-label">Bạn vừa hoàn tất ${initialTotal} lượt luyện tập ${
+            targetDeck
+              ? `(bộ "${escapeHtml(targetDeck.name)}")`
+              : filterMode === 'wrong_only'
+                ? '(ôn từ hay sai)'
+                : ''
+          }.</p>
 
           <div class="summary-stats-grid">
             <div class="summary-stat">

@@ -38,10 +38,16 @@ export async function renderWriteView(container, app, routeParams = {}) {
   ]);
 
   let settings = initialSettings;
+  let selectedDeckId = routeParams.deckId || 'active'; // 'active' = tất cả bộ đang bật | deck.id cụ thể
   const activeDeckIds = new Set(decks.filter((d) => d.enabled !== false).map((d) => d.id));
-  const poolAll = allCards.filter((c) => activeDeckIds.has(c.deckId) && extractHanziChars(c.hanzi).length > 0);
+  const getPoolForSelection = () => {
+    const allowedIds =
+      selectedDeckId === 'active' ? activeDeckIds : new Set([selectedDeckId]);
+    return allCards.filter((c) => allowedIds.has(c.deckId) && extractHanziChars(c.hanzi).length > 0);
+  };
+  let poolAll = getPoolForSelection();
 
-  if (!poolAll.length) {
+  if (!poolAll.length && allCards.length === 0) {
     container.innerHTML = `
       <div class="view-stack">
         <section class="card empty-study-card">
@@ -134,6 +140,20 @@ export async function renderWriteView(container, app, routeParams = {}) {
 
   function render() {
     cleanup();
+    poolAll = getPoolForSelection();
+    if (!poolAll.length) {
+      container.innerHTML = `
+        <div class="view-stack">
+          <section class="card empty-study-card">
+            <h1>Không có từ chữ Hán trong bộ đã chọn</h1>
+            <p>Hãy chọn bộ từ khác hoặc bật bộ từ trong mục Bộ từ &amp; Nhập.</p>
+            <button type="button" class="btn btn-primary btn-lg" id="write-go-decks">📥 Tới Bộ từ &amp; Nhập</button>
+          </section>
+        </div>
+      `;
+      container.querySelector('#write-go-decks')?.addEventListener('click', () => app.navigate('decks'));
+      return;
+    }
     const list = getFilteredList();
     if (!selectedCardId || !list.some((c) => c.id === selectedCardId)) {
       selectedCardId = list[0].id;
@@ -167,6 +187,18 @@ export async function renderWriteView(container, app, routeParams = {}) {
               <button type="button" class="btn btn-soft btn-sm" id="write-prev-word">◀ Từ trước</button>
               <button type="button" class="btn btn-soft btn-sm" id="write-next-word">Từ sau ▶</button>
             </div>
+          </div>
+
+          <div class="field-group" style="margin-bottom:8px;">
+            <select id="write-deck-select" class="select" aria-label="Chọn bộ từ luyện viết">
+              <option value="active" ${selectedDeckId === 'active' ? 'selected' : ''}>📚 Tất cả bộ từ đang bật</option>
+              ${decks
+                .map(
+                  (d) =>
+                    `<option value="${d.id}" ${selectedDeckId === d.id ? 'selected' : ''}>📖 ${escapeHtml(d.name)}</option>`
+                )
+                .join('')}
+            </select>
           </div>
 
           <div class="tab-pills">
@@ -280,6 +312,14 @@ export async function renderWriteView(container, app, routeParams = {}) {
           showSm2Prompt(wordUsedHint ? Math.min(2, res.autoGrade) : res.autoGrade);
         }
       },
+    });
+
+    // Đổi bộ từ luyện viết
+    container.querySelector('#write-deck-select')?.addEventListener('change', (e) => {
+      selectedDeckId = e.target.value;
+      selectedCardId = null;
+      charIndex = 0;
+      render();
     });
 
     // Sự kiện bộ lọc & chuyển từ

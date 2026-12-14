@@ -35,6 +35,7 @@ export async function renderDecksView(container, app) {
   let previewState = null; // Lưu dữ liệu xem trước trước khi xác nhận nhập
   let lastImportReport = null;
   let inspectedDeckId = null;
+  let renamingDeckId = null;
 
   async function render() {
     const [decks, cards] = await Promise.all([getAllDecks(), getAllCards()]);
@@ -76,13 +77,26 @@ export async function renderDecksView(container, app) {
                           : d.sourceType === 'url'
                             ? 'Link trực tiếp'
                             : 'Bộ mẫu';
+                  const isRenaming = renamingDeckId === d.id;
                   return `
                     <div class="deck-card ${d.enabled !== false ? '' : 'is-disabled'}">
                       <div class="deck-main">
-                        <label class="switch-label">
-                          <input type="checkbox" class="deck-toggle" data-id="${d.id}" ${d.enabled !== false ? 'checked' : ''} />
-                          <span class="deck-name">${escapeHtml(d.name)}</span>
-                        </label>
+                        ${
+                          isRenaming
+                            ? `
+                          <form class="deck-rename-form" data-id="${d.id}">
+                            <input type="text" class="input deck-rename-input" value="${escapeHtml(d.name)}" maxlength="80" aria-label="Tên bộ từ mới" required />
+                            <button type="submit" class="btn btn-sm btn-primary">💾 Lưu</button>
+                            <button type="button" class="btn btn-sm btn-soft deck-rename-cancel">Huỷ</button>
+                          </form>
+                        `
+                            : `
+                          <label class="switch-label">
+                            <input type="checkbox" class="deck-toggle" data-id="${d.id}" ${d.enabled !== false ? 'checked' : ''} />
+                            <span class="deck-name">${escapeHtml(d.name)}</span>
+                          </label>
+                        `
+                        }
                         <div class="deck-meta">
                           <span class="badge">${total} từ</span>
                           <span class="badge badge-soft">${sourceLabel}</span>
@@ -90,7 +104,9 @@ export async function renderDecksView(container, app) {
                         </div>
                       </div>
                       <div class="deck-actions">
+                        <button type="button" class="btn btn-sm btn-primary deck-study-btn" data-id="${d.id}" ${total === 0 ? 'disabled' : ''}>⚡ Ôn bộ này</button>
                         <button type="button" class="btn btn-sm btn-soft deck-inspect-btn" data-id="${d.id}">👁 Xem từ</button>
+                        <button type="button" class="btn btn-sm btn-soft deck-rename-btn" data-id="${d.id}">✏️ Đổi tên</button>
                         ${canSync ? `<button type="button" class="btn btn-sm btn-soft deck-sync-btn" data-id="${d.id}">🔄 Đồng bộ lại</button>` : ''}
                         <button type="button" class="btn btn-sm btn-danger-soft deck-del-btn" data-id="${d.id}">🗑 Xoá</button>
                       </div>
@@ -327,7 +343,11 @@ export async function renderDecksView(container, app) {
       <section class="card">
         <div class="section-head">
           <h3>Danh sách từ trong bộ (${filtered.length}/${deckCards.length} từ)</h3>
-          <button type="button" class="btn btn-sm btn-soft" id="btn-close-inspector">Đóng</button>
+          <div class="deck-actions">
+            ${deckCards.length ? `<button type="button" class="btn btn-sm btn-primary" id="btn-inspector-study">⚡ Ôn bộ này</button>` : ''}
+            ${deckCards.length ? `<button type="button" class="btn btn-sm btn-soft" id="btn-inspector-write">✍️ Viết bộ này</button>` : ''}
+            <button type="button" class="btn btn-sm btn-soft" id="btn-close-inspector">Đóng</button>
+          </div>
         </div>
         <div class="field-group">
           <input type="search" id="deck-word-search" class="input" placeholder="Tìm Hán tự, pinyin hoặc nghĩa tiếng Việt..." value="${escapeHtml(query)}" />
@@ -362,6 +382,12 @@ export async function renderDecksView(container, app) {
       searchEl?.focus();
       searchEl?.setSelectionRange(query.length, query.length);
     }
+    slot.querySelector('#btn-inspector-study')?.addEventListener('click', () => {
+      app.navigate('study', { deckId });
+    });
+    slot.querySelector('#btn-inspector-write')?.addEventListener('click', () => {
+      app.navigate('write', { deckId });
+    });
     slot.querySelector('#btn-close-inspector')?.addEventListener('click', () => {
       inspectedDeckId = null;
       slot.innerHTML = '';
@@ -402,6 +428,50 @@ export async function renderDecksView(container, app) {
         await saveDeck({ ...deck, enabled: chk.checked });
         app.refreshBadges();
         showToast(chk.checked ? `Đã bật "${deck.name}"` : `Đã tắt "${deck.name}"`, 'info');
+      });
+    });
+
+    // Ôn tập trực tiếp từ bộ từ này
+    container.querySelectorAll('.deck-study-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        app.navigate('study', { deckId: btn.dataset.id });
+      });
+    });
+
+    // Mở ô đổi tên bộ từ
+    container.querySelectorAll('.deck-rename-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        renamingDeckId = renamingDeckId === btn.dataset.id ? null : btn.dataset.id;
+        render();
+        if (renamingDeckId) {
+          const inp = container.querySelector('.deck-rename-input');
+          inp?.focus();
+          inp?.select();
+        }
+      });
+    });
+
+    // Lưu hoặc huỷ đổi tên bộ từ
+    container.querySelectorAll('.deck-rename-form').forEach((form) => {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const deck = decks.find((d) => d.id === form.dataset.id);
+        const newName = form.querySelector('.deck-rename-input')?.value?.trim();
+        if (!deck || !newName) {
+          showToast('Tên bộ từ không được để trống.', 'warn');
+          return;
+        }
+        await saveDeck({ ...deck, name: newName });
+        renamingDeckId = null;
+        showToast(`Đã đổi tên thành "${newName}"`, 'ok');
+        render();
+      });
+    });
+
+    container.querySelectorAll('.deck-rename-cancel').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        renamingDeckId = null;
+        render();
       });
     });
 
