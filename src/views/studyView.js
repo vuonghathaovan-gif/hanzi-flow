@@ -44,28 +44,133 @@ function shuffle(arr) {
   return copy;
 }
 
-/**
- * Xây dựng hàng đợi bài tập 5–10 phút (~10-14 lượt) từ các bộ từ đang bật.
- */
-function buildStudyQueue(cards, activeDeckIds, settings, dailyLog, filterMode = 'normal') {
-  const now = Date.now();
-  const activeCards = cards.filter((c) => activeDeckIds.has(c.deckId));
-  if (!activeCards.length) return [];
+function isCardLearned(card) {
+  return Boolean(card.reading?.lastReviewedAt || card.writing?.lastReviewedAt);
+}
 
-  let pool = activeCards;
-  if (filterMode === 'wrong_only') {
-    const wrongCards = activeCards.filter(
-      (c) =>
-        c.needPractice ||
-        (c.reading?.lapses || 0) > 0 ||
-        (c.writing?.lapses || 0) > 0 ||
-        (c.reading?.wrongCount || 0) > 0 ||
-        (c.writing?.wrongCount || 0) > 0
-    );
-    pool = wrongCards.length ? wrongCards : activeCards;
+function isCardTrouble(card) {
+  return Boolean(
+    card.needPractice ||
+      (card.reading?.lapses || 0) > 0 ||
+      (card.writing?.lapses || 0) > 0 ||
+      (card.reading?.wrongCount || 0) > 0 ||
+      (card.writing?.wrongCount || 0) > 0
+  );
+}
+
+/**
+ * Xây dựng hàng đợi bài tập theo đúng lựa chọn của người học:
+ * - scope: 'unlearned' (Học tiếp từ chưa học) | 'learned' (Ôn tập từ đã học) | 'smart' (SM-2) | 'wrong' (Hay sai)
+ * - types: { flashcard, handwrite, match, listen }
+ * - wordLimit: số từ muốn học (0 = tất cả)
+ */
+function buildCustomStudyQueue(cards, targetDeckIds, settings, dailyLog, config) {
+  const now = Date.now();
+  const deckCards = cards.filter((c) => targetDeckIds.has(c.deckId));
+  if (!deckCards.length) return [];
+
+  if (config.scope === 'smart') {
+    return buildSmartStudyQueue(deckCards, settings, dailyLog, config.types, config.wordLimit);
   }
 
-  // Ưu tiên từ hay sai ("cần luyện") xuất hiện nhiều hơn và sớm hơn
+  let selected = [];
+  if (config.scope === 'unlearned') {
+    // Giữ nguyên thứ tự bộ từ để "Học tiếp" đi tuần tự các từ chưa học
+    selected = deckCards.filter((c) => !isCardLearned(c));
+  } else if (config.scope === 'learned') {
+    // Ưu tiên từ đã học đến hạn / hay sai trước
+    selected = deckCards
+      .filter((c) => isCardLearned(c))
+      .sort((a, b) => {
+        const aDue = Math.min(a.reading?.dueAt || Infinity, a.writing?.dueAt || Infinity);
+        const bDue = Math.min(b.reading?.dueAt || Infinity, b.writing?.dueAt || Infinity);
+        if (a.needPractice !== b.needPractice) return Number(Boolean(b.needPractice)) - Number(Boolean(a.needPractice));
+        return aDue - bDue;
+      });
+  } else if (config.scope === 'wrong') {
+    const trouble = deckCards.filter(isCardTrouble);
+    selected = trouble.length ? trouble : deckCards;
+  }
+
+  if (!selected.length) return [];
+
+  const limit = config.wordLimit > 0 ? config.wordLimit : selected.length;
+  const chosenCards = selected.slice(0, limit);
+  const queue = [];
+
+  chosenCards.forEach((card, idx) => {
+    const learned = isCardLearned(card);
+    if (config.includeIntro && !learned) {
+      queue.push({ kind: 'intro', card, skill: 'reading', isNew: true });
+    }
+    if (config.types.flashcard) {
+      queue.push({ kind: 'flashcard', card, skill: 'reading', isNew: !learned });
+    }
+    if (config.types.listen) {
+      const listenKinds = ['mcq_pinyin', 'listen_meaning', 'listen_write'];
+      const lk = listenKinds[idx % listenKinds.length];
+      queue.push({
+        kind: lk,
+        card,
+        skill: lk === 'listen_write' ? 'writing' : 'reading',
+        isNew: !learned,
+      });
+    }
+    if (config.types.handwrite && extractHanziChars(card.hanzi).length > 0) {
+      const preferredMode =
+        !card.writing?.lastReviewedAt || card.needPractice || (card.writing?.reps || 0) < 2
+          ? 'trace'
+          : 'recall';
+      queue.push({ kind: 'handwrite', card, skill: 'writing', isNew: !learned, preferredMode });
+    }
+  });
+
+  // Tạo các lượt Nối nghĩa (ghép cặp Hán <-> Nghĩa theo nhóm 2-4 từ, hoặc trắc nghiệm nếu chỉ có 1 từ)
+  if (config.types.match) {
+    if (chosenCards.length >= 2) {
+      const matchBatches = [];
+      for (let i = 0; i < chosenCards.length; i += 4) {
+        let batch = chosenCards.slice(i, i + 4);
+        if (batch.length === 1 && chosenCards.length >= 2) {
+          batch = chosenCards.slice(-2);
+        }
+        matchBatches.push({
+          kind: 'match_pairs',
+          card: batch[0],
+          pairCards: batch,
+          skill: 'reading',
+          isNew: !isCardLearned(batch[0]),
+        });
+      }
+      // Nếu có các dạng bài khác thì xen kẽ Nối nghĩa hợp lý, nếu chỉ chọn Nối nghĩa thì xếp nối tiếp
+      if (queue.length === 0) {
+        queue.push(...matchBatches);
+      } else {
+        matchBatches.forEach((mb, bIdx) => {
+          const pos = Math.min(queue.length, (bIdx + 1) * 3);
+          queue.splice(pos, 0, mb);
+        });
+      }
+    } else if (chosenCards.length === 1) {
+      queue.push({
+        kind: 'mcq_hanzi_meaning',
+        card: chosenCards[0],
+        skill: 'reading',
+        isNew: !isCardLearned(chosenCards[0]),
+      });
+    }
+  }
+
+  return queue;
+}
+
+/**
+ * Xây dựng hàng đợi thông minh SM-2 (~5-10 phút).
+ */
+function buildSmartStudyQueue(pool, settings, dailyLog, types = { flashcard: true, handwrite: true, match: true, listen: true }, wordLimit = 0) {
+  const now = Date.now();
+  if (!pool.length) return [];
+
   const prioritizeNeedPractice = (list) =>
     [...list].sort((a, b) => Number(Boolean(b.needPractice)) - Number(Boolean(a.needPractice)));
 
@@ -76,68 +181,54 @@ function buildStudyQueue(cards, activeDeckIds, settings, dailyLog, filterMode = 
   );
 
   const remainingNew = Math.max(0, (settings.dailyNewLimit ?? 10) - (dailyLog.newLearned || 0));
-  const pickedNew = filterMode === 'wrong_only' ? [] : newCards.slice(0, Math.min(4, remainingNew));
+  const maxNew = wordLimit > 0 ? Math.min(wordLimit, remainingNew) : Math.min(4, remainingNew);
+  const pickedNew = newCards.slice(0, maxNew);
 
   const queue = [];
-  const readingExerciseTypes = [
-    'flashcard',
-    'mcq_hanzi_meaning',
-    'mcq_meaning_hanzi',
-    'mcq_pinyin',
-    'listen_meaning',
-  ];
+  const readingExerciseTypes = [];
+  if (types.flashcard) readingExerciseTypes.push('flashcard');
+  if (types.match) readingExerciseTypes.push('mcq_hanzi_meaning', 'mcq_meaning_hanzi');
+  if (types.listen) readingExerciseTypes.push('mcq_pinyin', 'listen_meaning');
+  if (!readingExerciseTypes.length) readingExerciseTypes.push('flashcard');
 
-  // 1) Đưa từ mới vào: giới thiệu trước -> xen kẽ đa dạng dạng bài đọc/nghe -> tập viết mẫu
   pickedNew.forEach((card, idx) => {
     queue.push({ kind: 'intro', card, skill: 'reading', isNew: true });
     const firstCheckType = readingExerciseTypes[idx % readingExerciseTypes.length];
     queue.push({ kind: firstCheckType, card, skill: 'reading', isNew: true });
-    const chars = extractHanziChars(card.hanzi);
-    if (chars.length) {
-      if (idx % 3 === 2) {
-        queue.push({ kind: 'listen_write', card, skill: 'writing', isNew: true });
-      } else {
-        queue.push({ kind: 'handwrite', card, skill: 'writing', isNew: true, preferredMode: 'trace' });
-      }
+    if (types.handwrite && extractHanziChars(card.hanzi).length) {
+      queue.push({ kind: 'handwrite', card, skill: 'writing', isNew: true, preferredMode: 'trace' });
     }
   });
 
-  // 2) Đưa thẻ ôn tập đến hạn (đọc)
   dueReading.slice(0, 6).forEach((card, idx) => {
     const type = readingExerciseTypes[idx % readingExerciseTypes.length];
     queue.push({ kind: type, card, skill: 'reading', isNew: false });
   });
 
-  // 3) Đưa thẻ ôn tập đến hạn (viết / nghe-viết)
-  dueWriting.slice(0, 4).forEach((card, idx) => {
-    const chars = extractHanziChars(card.hanzi);
-    if (!chars.length) return;
-    if (idx % 3 === 2) {
-      queue.push({ kind: 'listen_write', card, skill: 'writing', isNew: false });
-    } else {
+  if (types.handwrite) {
+    dueWriting.slice(0, 4).forEach((card) => {
+      if (!extractHanziChars(card.hanzi).length) return;
       const preferredMode = card.needPractice || (card.writing?.reps || 0) < 2 ? 'trace' : 'recall';
       queue.push({ kind: 'handwrite', card, skill: 'writing', isNew: false, preferredMode });
-    }
-  });
+    });
+  }
 
-  // 4) Nếu chưa có thẻ đến hạn (nhưng bộ từ có sẵn thẻ), tạo phiên luyện tập tổng hợp tự do
   if (queue.length === 0) {
-    const fallback = shuffle(pool).slice(0, Math.min(6, pool.length));
+    const fallback = shuffle(pool).slice(0, wordLimit > 0 ? Math.min(wordLimit, pool.length) : Math.min(6, pool.length));
     fallback.forEach((card, idx) => {
       if (idx === 0 && isSkillNew(card, 'reading')) {
         queue.push({ kind: 'intro', card, skill: 'reading', isNew: false });
       }
       const type = readingExerciseTypes[idx % readingExerciseTypes.length];
       queue.push({ kind: type, card, skill: 'reading', isNew: false });
-      if (idx % 2 === 0 && extractHanziChars(card.hanzi).length) {
+      if (types.handwrite && idx % 2 === 0 && extractHanziChars(card.hanzi).length) {
         const preferredMode = card.needPractice || (card.writing?.reps || 0) < 2 ? 'trace' : 'recall';
         queue.push({ kind: 'handwrite', card, skill: 'writing', isNew: false, preferredMode });
       }
     });
   }
 
-  // 5) Chèn thêm 1 bài Ghép cặp nếu có đủ từ (>= 4 từ khác nhau)
-  if (pool.length >= 4 && queue.length >= 2) {
+  if (types.match && pool.length >= 4 && queue.length >= 2) {
     const pairCards = shuffle(pool).slice(0, 4);
     const insertAt = Math.min(3, queue.length);
     queue.splice(insertAt, 0, {
@@ -160,25 +251,15 @@ export async function renderStudyView(container, app, routeParams = {}) {
   ]);
   const todayStr = getLocalDateStr();
   let dailyLog = await getDailyLog(todayStr);
+  let latestSettings = settings;
 
-  // Nếu người dùng bấm "Ôn bộ này" từ một bộ từ cụ thể thì chỉ lọc đúng bộ đó
-  const targetDeck = routeParams.deckId ? decks.find((d) => d.id === routeParams.deckId) : null;
-  const targetDeckIds = targetDeck
-    ? new Set([targetDeck.id])
-    : new Set(decks.filter((d) => d.enabled !== false).map((d) => d.id));
-  const filterMode = routeParams.mode === 'wrong' ? 'wrong_only' : 'normal';
-  const queue = buildStudyQueue(allCards, targetDeckIds, settings, dailyLog, filterMode);
-
-  if (!queue.length) {
+  const enabledDeckIds = new Set(decks.filter((d) => d.enabled !== false).map((d) => d.id));
+  if (!decks.length || !allCards.length) {
     container.innerHTML = `
       <div class="view-stack">
         <section class="card empty-study-card">
           <h1>Chưa có từ vựng để học</h1>
-          <p>${
-            targetDeck
-              ? `Bộ từ "${escapeHtml(targetDeck.name)}" hiện chưa có từ vựng nào.`
-              : 'Bạn cần bật ít nhất một bộ từ hoặc nạp bộ mẫu HSK4 để bắt đầu phiên học.'
-          }</p>
+          <p>Bạn cần nạp ít nhất một bộ từ hoặc nạp bộ mẫu HSK4 để bắt đầu phiên học.</p>
           <button type="button" class="btn btn-primary btn-lg" id="study-go-decks">📥 Tới Bộ từ &amp; Nhập</button>
         </section>
       </div>
@@ -187,16 +268,230 @@ export async function renderStudyView(container, app, routeParams = {}) {
     return;
   }
 
-  const activePool = allCards.filter((c) => targetDeckIds.has(c.deckId));
-  const sessionStartTime = Date.now();
-  let currentIndex = 0;
-  let initialTotal = queue.length;
-  let sessionXp = 0;
-  let correctCount = 0;
-  let attemptCount = 0;
-  let activeWidget = null;
-  let currentSettings = settings;
-  const countedNewCardIds = new Set();
+  // Cấu hình phiên học (có thể chọn ngay khi vào Học hoặc từ nút Ôn bộ này)
+  const studyConfig = {
+    deckId: routeParams.deckId || 'active', // 'active' | deck.id
+    scope:
+      routeParams.mode === 'wrong'
+        ? 'wrong'
+        : routeParams.scope || (routeParams.deckId ? 'unlearned' : 'smart'),
+    wordLimit: Number(routeParams.wordLimit ?? 10),
+    includeIntro: routeParams.includeIntro ?? false,
+    types: {
+      flashcard: routeParams.types?.flashcard ?? true,
+      handwrite: routeParams.types?.handwrite ?? true,
+      match: routeParams.types?.match ?? true,
+      listen: routeParams.types?.listen ?? Boolean(routeParams.autoStart),
+    },
+  };
+
+  const getSelectedDeckIds = () => {
+    if (studyConfig.deckId !== 'active') return new Set([studyConfig.deckId]);
+    return enabledDeckIds.size ? enabledDeckIds : new Set(decks.map((d) => d.id));
+  };
+
+  // Nếu mở từ nút Trang chủ ("Bắt đầu học") hoặc "Luyện lại từ sai" thì vào học ngay
+  if (routeParams.autoStart || routeParams.mode === 'wrong') {
+    const quickQueue = buildCustomStudyQueue(allCards, getSelectedDeckIds(), settings, dailyLog, studyConfig);
+    if (quickQueue.length) {
+      await runStudySession(quickQueue);
+      return;
+    }
+  }
+
+  renderSetupScreen();
+
+  function renderSetupScreen() {
+    const selectedIds = getSelectedDeckIds();
+    const deckPool = allCards.filter((c) => selectedIds.has(c.deckId));
+    const unlearnedCount = deckPool.filter((c) => !isCardLearned(c)).length;
+    const learnedCount = deckPool.filter((c) => isCardLearned(c)).length;
+    const wrongCount = deckPool.filter(isCardTrouble).length;
+
+    // Nếu người dùng chọn "Chưa học" nhưng hết từ mới, gợi ý chuyển nhưng vẫn hiển thị rõ số lượng
+    const previewQueue = buildCustomStudyQueue(allCards, selectedIds, settings, dailyLog, studyConfig);
+    const hasAnyType = Object.values(studyConfig.types).some(Boolean);
+    const scopeCount =
+      studyConfig.scope === 'unlearned'
+        ? unlearnedCount
+        : studyConfig.scope === 'learned'
+          ? learnedCount
+          : studyConfig.scope === 'wrong'
+            ? wrongCount
+            : deckPool.length;
+    const effectiveWordCount =
+      studyConfig.wordLimit > 0 ? Math.min(studyConfig.wordLimit, scopeCount) : scopeCount;
+
+    container.innerHTML = `
+      <div class="view-stack">
+        <section class="card card-illustrated">
+          <div class="section-head">
+            <div>
+              <h1>Tuỳ chọn phiên ôn tập</h1>
+              <p class="muted-label">Chọn bộ từ, dạng bài (Flashcard, Viết chữ, Nối nghĩa), số từ và học tiếp hay ôn lại.</p>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="study-cfg-deck">📚 Bộ từ muốn học</label>
+            <select id="study-cfg-deck" class="select">
+              <option value="active" ${studyConfig.deckId === 'active' ? 'selected' : ''}>Tất cả bộ từ đang bật (${allCards.filter((c) => enabledDeckIds.has(c.deckId)).length} từ)</option>
+              ${decks
+                .map((d) => {
+                  const cnt = allCards.filter((c) => c.deckId === d.id).length;
+                  return `<option value="${d.id}" ${studyConfig.deckId === d.id ? 'selected' : ''}>${escapeHtml(d.name)} (${cnt} từ)</option>`;
+                })
+                .join('')}
+            </select>
+          </div>
+
+          <div class="field-group">
+            <div class="field-label">🎯 Chọn nhóm từ</div>
+            <div class="setup-scope-grid">
+              <button type="button" class="btn setup-chip ${studyConfig.scope === 'unlearned' ? 'active' : ''}" data-scope="unlearned">
+                🆕 Học tiếp (chưa học) <span>${unlearnedCount} từ</span>
+              </button>
+              <button type="button" class="btn setup-chip ${studyConfig.scope === 'learned' ? 'active' : ''}" data-scope="learned">
+                🔁 Ôn tập (đã học) <span>${learnedCount} từ</span>
+              </button>
+              <button type="button" class="btn setup-chip ${studyConfig.scope === 'smart' ? 'active' : ''}" data-scope="smart">
+                ✨ Thông minh (SM-2) <span>${deckPool.length} từ</span>
+              </button>
+              <button type="button" class="btn setup-chip ${studyConfig.scope === 'wrong' ? 'active' : ''}" data-scope="wrong">
+                ⚠️ Từ hay sai <span>${wrongCount} từ</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div class="field-label">🧩 Chọn dạng bài học (chọn 1 hoặc nhiều)</div>
+            <div class="setup-types-grid">
+              <label class="setup-type-card ${studyConfig.types.flashcard ? 'active' : ''}">
+                <input type="checkbox" class="cfg-type-chk" data-type="flashcard" ${studyConfig.types.flashcard ? 'checked' : ''} />
+                <span>🃏 Flashcard</span>
+              </label>
+              <label class="setup-type-card ${studyConfig.types.handwrite ? 'active' : ''}">
+                <input type="checkbox" class="cfg-type-chk" data-type="handwrite" ${studyConfig.types.handwrite ? 'checked' : ''} />
+                <span>✍️ Viết chữ</span>
+              </label>
+              <label class="setup-type-card ${studyConfig.types.match ? 'active' : ''}">
+                <input type="checkbox" class="cfg-type-chk" data-type="match" ${studyConfig.types.match ? 'checked' : ''} />
+                <span>🔗 Nối nghĩa</span>
+              </label>
+              <label class="setup-type-card ${studyConfig.types.listen ? 'active' : ''}">
+                <input type="checkbox" class="cfg-type-chk" data-type="listen" ${studyConfig.types.listen ? 'checked' : ''} />
+                <span>🎧 Nghe &amp; Pinyin</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div class="field-label">🔢 Số từ muốn học</div>
+            <div class="setup-limit-row">
+              ${[5, 10, 15, 20, 0]
+                .map(
+                  (num) => `
+                <button type="button" class="btn btn-sm limit-chip ${studyConfig.wordLimit === num ? 'active' : ''}" data-limit="${num}">
+                  ${num === 0 ? 'Tất cả' : `${num} từ`}
+                </button>
+              `
+                )
+                .join('')}
+              <input type="number" id="study-cfg-limit" class="input input-num" min="1" max="200" value="${studyConfig.wordLimit || deckPool.length}" aria-label="Số từ tuỳ chỉnh" />
+            </div>
+          </div>
+
+          ${
+            studyConfig.scope === 'unlearned'
+              ? `
+            <label class="hw-check-pill" style="margin-bottom:12px;">
+              <input type="checkbox" id="study-cfg-intro" ${studyConfig.includeIntro ? 'checked' : ''} />
+              <span>Hiện thẻ làm quen &amp; thứ tự nét trước khi kiểm tra</span>
+            </label>
+          `
+              : ''
+          }
+
+          ${
+            !hasAnyType
+              ? '<div class="alert-box alert-error">Vui lòng chọn ít nhất 1 dạng bài học (Flashcard, Viết chữ, Nối nghĩa hoặc Nghe).</div>'
+              : scopeCount === 0
+                ? `<div class="alert-box alert-error">${
+                    studyConfig.scope === 'unlearned'
+                      ? 'Bạn đã học hết các từ trong bộ này rồi! Hãy chọn "Ôn tập (đã học)" để ôn lại.'
+                      : studyConfig.scope === 'learned'
+                        ? 'Chưa có từ nào đã học trong bộ này. Hãy chọn "Học tiếp (chưa học)" trước nhé.'
+                        : 'Không có từ nào phù hợp với lựa chọn hiện tại.'
+                  }</div>`
+                : ''
+          }
+
+          <button type="button" class="btn btn-primary btn-lg btn-block" id="study-start-custom" ${
+            !hasAnyType || previewQueue.length === 0 ? 'disabled' : ''
+          }>
+            ▶ Bắt đầu học (${effectiveWordCount} từ · ${previewQueue.length} lượt)
+          </button>
+        </section>
+      </div>
+    `;
+
+    container.querySelector('#study-cfg-deck')?.addEventListener('change', (e) => {
+      studyConfig.deckId = e.target.value;
+      renderSetupScreen();
+    });
+
+    container.querySelectorAll('[data-scope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        studyConfig.scope = btn.dataset.scope;
+        renderSetupScreen();
+      });
+    });
+
+    container.querySelectorAll('.cfg-type-chk').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        studyConfig.types[chk.dataset.type] = chk.checked;
+        renderSetupScreen();
+      });
+    });
+
+    container.querySelectorAll('[data-limit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        studyConfig.wordLimit = Number(btn.dataset.limit);
+        renderSetupScreen();
+      });
+    });
+
+    container.querySelector('#study-cfg-limit')?.addEventListener('change', (e) => {
+      const v = Math.max(1, Math.min(200, Number(e.target.value) || 10));
+      studyConfig.wordLimit = v;
+      renderSetupScreen();
+    });
+
+    container.querySelector('#study-cfg-intro')?.addEventListener('change', (e) => {
+      studyConfig.includeIntro = e.target.checked;
+      renderSetupScreen();
+    });
+
+    container.querySelector('#study-start-custom')?.addEventListener('click', async () => {
+      const q = buildCustomStudyQueue(allCards, getSelectedDeckIds(), settings, dailyLog, studyConfig);
+      if (!q.length) return;
+      await runStudySession(q);
+    });
+  }
+
+  async function runStudySession(queue) {
+    const targetDeckIds = getSelectedDeckIds();
+    const targetDeck = studyConfig.deckId !== 'active' ? decks.find((d) => d.id === studyConfig.deckId) : null;
+    const activePool = allCards.filter((c) => targetDeckIds.has(c.deckId));
+    const sessionStartTime = Date.now();
+    let currentIndex = 0;
+    let initialTotal = queue.length;
+    let sessionXp = 0;
+    let correctCount = 0;
+    let attemptCount = 0;
+    let activeWidget = null;
+    let currentSettings = latestSettings;
+    const countedNewCardIds = new Set();
 
   function cleanupWidget() {
     if (activeWidget && activeWidget.destroy) {
@@ -277,6 +572,7 @@ export async function renderStudyView(container, app, routeParams = {}) {
       ...streakRes.settings,
       totalXp: (currentSettings.totalXp || 0) + xpGain + questCheck.bonusXp,
     };
+    latestSettings = currentSettings;
     await saveSettings(currentSettings);
 
     if (streakRes.earnedFreeze) {
@@ -364,9 +660,13 @@ export async function renderStudyView(container, app, routeParams = {}) {
           <p class="muted-label">Bạn vừa hoàn tất ${initialTotal} lượt luyện tập ${
             targetDeck
               ? `(bộ "${escapeHtml(targetDeck.name)}")`
-              : filterMode === 'wrong_only'
-                ? '(ôn từ hay sai)'
-                : ''
+              : studyConfig.scope === 'wrong'
+                ? '(từ hay sai)'
+                : studyConfig.scope === 'unlearned'
+                  ? '(học tiếp từ chưa học)'
+                  : studyConfig.scope === 'learned'
+                    ? '(ôn tập từ đã học)'
+                    : ''
           }.</p>
 
           <div class="summary-stats-grid">
@@ -386,13 +686,22 @@ export async function renderStudyView(container, app, routeParams = {}) {
 
           <div class="summary-actions">
             <button type="button" class="btn btn-primary btn-lg" id="sum-again">🔁 Học thêm phiên nữa</button>
+            <button type="button" class="btn btn-soft btn-lg" id="sum-config">⚙️ Đổi dạng bài / Số từ</button>
             <button type="button" class="btn btn-soft btn-lg" id="sum-home">🏠 Về Trang chủ</button>
           </div>
         </section>
       </div>
     `;
 
-    container.querySelector('#sum-again')?.addEventListener('click', () => renderStudyView(container, app, routeParams));
+    container.querySelector('#sum-again')?.addEventListener('click', async () => {
+      const nextQ = buildCustomStudyQueue(allCards, getSelectedDeckIds(), currentSettings, dailyLog, studyConfig);
+      if (nextQ.length) {
+        await runStudySession(nextQ);
+      } else {
+        renderSetupScreen();
+      }
+    });
+    container.querySelector('#sum-config')?.addEventListener('click', () => renderSetupScreen());
     container.querySelector('#sum-home')?.addEventListener('click', () => app.navigate('home'));
   }
 
@@ -821,7 +1130,16 @@ export async function renderStudyView(container, app, routeParams = {}) {
 
       container.querySelector('#match-continue-btn')?.addEventListener('click', async () => {
         const ok = mistakes <= 1;
-        await commitCardGrade(item, ok ? 3 : 2, ok, 15);
+        const grade = ok ? 3 : 2;
+        // Cập nhật lịch ôn đọc cho toàn bộ các từ đã nối cặp trong lượt này
+        await commitCardGrade(item, grade, ok, 15);
+        for (const extraCard of pairs.slice(1)) {
+          const liveCard = allCards.find((c) => c.id === extraCard.id) || extraCard;
+          const nextSched = computeNextSchedule(liveCard.reading, grade);
+          const updated = { ...liveCard, reading: nextSched, updatedAt: Date.now() };
+          await saveCard(updated);
+          Object.assign(liveCard, updated);
+        }
         nextStep();
       });
     }
@@ -1040,9 +1358,14 @@ export async function renderStudyView(container, app, routeParams = {}) {
 
     container.querySelector('#study-exit-btn')?.addEventListener('click', () => {
       cleanupWidget();
-      app.navigate('home');
+      if (routeParams.autoStart) {
+        app.navigate('home');
+      } else {
+        renderSetupScreen();
+      }
     });
   }
 
   await renderCurrentStep();
+  }
 }

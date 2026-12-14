@@ -1780,7 +1780,84 @@ p {
   color: #ffffff;
 }
 
+/* Tuỳ chọn phiên ôn tập (Chọn nhóm từ, dạng bài, số từ) */
+.setup-scope-grid,
+.setup-types-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.setup-chip {
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 8px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: center;
+}
+
+.setup-chip span {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.setup-chip.active {
+  background: var(--accent-gold);
+  color: #1e293b;
+}
+
+.setup-chip.active span {
+  color: #1e293b;
+}
+
+.setup-type-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 2px solid var(--border);
+  box-shadow: 0 2px 0 var(--border);
+  background: var(--surface);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.setup-type-card input {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--primary);
+}
+
+.setup-type-card.active {
+  background: var(--surface-mint);
+}
+
+.setup-limit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.limit-chip {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.limit-chip.active {
+  background: var(--accent-coral);
+  color: #ffffff;
+}
+
 @media (max-width: 480px) {
+  .setup-scope-grid,
+  .setup-types-grid {
+    grid-template-columns: 1fr;
+  }
   .mcq-options-grid {
     grid-template-columns: 1fr;
   }

@@ -142,7 +142,7 @@ export async function renderHomeView(container, app) {
       app.navigate('decks');
       return;
     }
-    app.navigate('study');
+    app.navigate('study', { autoStart: true });
   });
 
   container.querySelector('#home-go-write')?.addEventListener('click', () => app.navigate('write'));
